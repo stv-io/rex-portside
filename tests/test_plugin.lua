@@ -21,20 +21,19 @@ assert(keys["cmd+shift+o"] == "portside_toggle")
 assert(actions.portside_auto_on and actions.portside_auto_off)
 result = { ok = true, stderr = "" }
 actions.portside_toggle.run({ block_id = "block:1" })
-assert(table.concat(ran.argv, " ") == "/usr/bin/env python3 " .. here .. "/bin/portside toggle --block block:1")
-assert(io.open(ran.argv[3])):close()
+assert(table.concat(ran.argv, " ") == here .. "/bin/portside toggle --block block:1")
 assert(ran.opts.env.PORTSIDE_WIDTH == nil)
 
 result = { ok = false, stderr = "portside: went wrong\n" }
 fails("portside: went wrong$", actions.portside_toggle.run, { block_id = "block:1" })
 result = nil
-fails("portside: ", actions.portside_toggle.run, { block_id = "block:1" })
+fails("can't run .*bin/portside", actions.portside_toggle.run, { block_id = "block:1" })
 
 keys, result = {}, { ok = true, stderr = "" }
 plugin.setup({ key = false, width = 40, open = "my-open" }, { dir = "/amber/rex-portside" })
 assert(next(keys) == nil)
 actions.portside_auto_on.run({})
-assert(table.concat(ran.argv, " ") == "/usr/bin/env python3 /amber/rex-portside/bin/portside auto on")
+assert(table.concat(ran.argv, " ") == "/amber/rex-portside/bin/portside auto on")
 assert(ran.opts.env.PORTSIDE_WIDTH == "40" and ran.opts.env.PORTSIDE_OPEN == "my-open")
 
 fails("unknown option wdith", plugin.setup, { wdith = 1 })

@@ -24,7 +24,7 @@ local function checkout()
 end
 
 local function portside(cfg, argv)
-  local command = { "/usr/bin/env", "python3", cfg.bin }
+  local command = { cfg.bin }
   for _, a in ipairs(argv) do command[#command + 1] = a end
   local r, err = rex.exec(command, {
     timeout = 10,
@@ -35,7 +35,9 @@ local function portside(cfg, argv)
       PORTSIDE_OPEN = cfg.open,
     },
   })
-  if not r then error("portside: " .. tostring(err)) end
+  if not r then
+    error("portside: can't run " .. cfg.bin .. " (" .. tostring(err) .. "). With Amber, add the build line from the README")
+  end
   if not r.ok then
     error(r.timed_out and "portside: no answer in 10 seconds" or (r.stderr:gsub("%s+$", "")))
   end

@@ -8,3 +8,4 @@ First version.
 - Tailscale, public (Funnel) and local network addresses under each server
 - Opens by itself when a crit review starts (macOS)
 - rex plugin module with a shortcut and command palette actions
+- One program without dependencies, for macOS and, experimentally, Linux

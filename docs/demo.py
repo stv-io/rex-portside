@@ -2,7 +2,8 @@
 
 Run it in a throwaway container, because it listens on ports 5173, 8000 and 55262:
   apt-get install fonts-dejavu-core fonts-noto-color-emoji; pip install pillow pyte
-  python3 docs/demo.py OUTPUT_FOLDER
+  python3 docs/demo.py PORTSIDE OUTPUT_FOLDER
+PORTSIDE is the program built for it: go build -tags demo -o portside ./cmd/portside
 """
 
 import fcntl
@@ -23,7 +24,7 @@ import pyte
 from PIL import Image, ImageDraw, ImageFont
 
 ROOT = Path(__file__).resolve().parent.parent
-OUT = Path(sys.argv[1])
+PORTSIDE, OUT = Path(sys.argv[1]).resolve(), Path(sys.argv[2])
 COLS, ROWS, LEFT = 36, 21, 60
 SCALE = 2
 CW, CH, PAD, HEAD, FOOT = 9 * SCALE, 19 * SCALE, 12 * SCALE, 34 * SCALE, 40 * SCALE
@@ -33,17 +34,6 @@ BOLD = ImageFont.truetype(f"{FONTS}/dejavu/DejaVuSansMono-Bold.ttf", 15 * SCALE)
 SANS = ImageFont.truetype(f"{FONTS}/dejavu/DejaVuSans.ttf", 14 * SCALE)
 BG, LINE, FG, DIM = "#1b1b26", "#3a3b4d", "#c9d1f0", "#767a94"
 COLOURS = {"default": FG, "blue": "#7aa2f7", "cyan": "#73daca", "magenta": "#bb9af7", "red": "#f7768e", "green": "#9ece6a"}
-
-# The panel as shipped, except that it looks more often and has a made-up LAN address.
-VIEW = f"""
-import importlib.machinery, importlib.util, sys
-sys.dont_write_bytecode = True
-l = importlib.machinery.SourceFileLoader("portside", {str(ROOT / "bin/portside")!r})
-p = importlib.util.module_from_spec(importlib.util.spec_from_loader("portside", l)); l.exec_module(p)
-p.lan_ip, p.REFRESH, sys.argv = (lambda: "192.168.1.20"), 0.3, ["portside", "view"]
-p.main()
-"""
-
 
 def serve(port, page, session=None):
     class Handler(http.server.BaseHTTPRequestHandler):
@@ -103,7 +93,7 @@ class Demo:
         fcntl.ioctl(tty, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))
         env = {**os.environ, "HOME": str(self.dir), "FAKE": str(self.dir), "REX_BLOCK": "agent",
                "PATH": f"{ROOT}/tests/fake:{os.environ['PATH']}", "PORTSIDE_OPEN": "true"}
-        self.viewer = subprocess.Popen([sys.executable, "-c", VIEW], env=env, stdin=tty, stdout=tty, stderr=tty)
+        self.viewer = subprocess.Popen([PORTSIDE, "view"], env=env, stdin=tty, stdout=tty, stderr=tty)
         os.close(tty)
 
     def until(self, text):

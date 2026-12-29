@@ -1,0 +1,66 @@
+# Push a tag like v0.2.0, the same as cmd/portside/VERSION, to publish a release.
+name: Release
+on:
+  push:
+    tags: ["v*"]
+permissions: {}
+jobs:
+  test:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: The tag must match the version in the program
+        run: test "$GITHUB_REF_NAME" = "v$(cat cmd/portside/VERSION)"
+      - run: scripts/release.sh
+      - run: gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes dist/*
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  # Runs only once the repo has a variable HOMEBREW_TAP (stv-io/homebrew-tap) and a secret
+  # HOMEBREW_TAP_TOKEN: a fine-grained token that can write the contents of that one repo.
+  homebrew:
+    needs: release
+    if: vars.HOMEBREW_TAP != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Write the formula
+        run: |
+          curl -fsSL -o source.tar.gz "https://github.com/$GITHUB_REPOSITORY/archive/refs/tags/$GITHUB_REF_NAME.tar.gz"
+          scripts/formula.sh "$(sha256sum source.tar.gz | cut -d' ' -f1)" > rex-portside.rb
+      - name: Push it to the tap
+        env:
+          TAP: ${{ vars.HOMEBREW_TAP }}
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          gh auth setup-git
+          git clone "https://github.com/$TAP" tap
+          mkdir -p tap/Formula
+          cp rex-portside.rb tap/Formula/
+          cd tap
+          git add Formula/rex-portside.rb
+          git diff --cached --quiet && exit 0
+          git -c user.name="github-actions[bot]" \
+            -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -m "rex-portside $GITHUB_REF_NAME"
+          git push

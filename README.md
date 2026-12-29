@@ -20,11 +20,23 @@ you. Click one to open it.
 
 ## Requirements
 
-- Rex on macOS. The panel's tests also pass on Linux, but opening by itself needs macOS.
-- Python 3.9 or later. There is nothing else to install.
+- Rex on macOS. On Linux it is experimental: see [Linux](#linux).
 - Optional: crit, and Tailscale.
 
 ## Install
+
+### With Homebrew
+
+```sh
+brew install stv-io/tap/rex-portside
+```
+
+It prints the lines to add to `~/.config/rex/init.lua`. On Apple Silicon:
+
+```lua
+package.path = "/opt/homebrew/opt/rex-portside/libexec/lua/?/init.lua;" .. package.path
+require("rex-portside").setup({})
+```
 
 ### With [Amber](https://github.com/rawnly/amber)
 
@@ -32,7 +44,7 @@ you. Click one to open it.
 -- ~/.config/rex/init.lua
 amber.setup({
   plugins = {
-    { "stv-io/rex-portside", opts = {} },
+    { "stv-io/rex-portside", version = "^0.1.0", build = "sh scripts/get-portside.sh", opts = {} },
   },
 })
 ```
@@ -41,10 +53,17 @@ amber.setup({
 amber install
 ```
 
+The build step downloads the program for your machine from this repo's release and checks
+it against the release's checksums. To compile it yourself, with Go, use
+`build = "go build -o bin/portside ./cmd/portside"`.
+
 ### By hand
 
 ```sh
 git clone https://github.com/stv-io/rex-portside ~/.config/rex/plugins/rex-portside
+cd ~/.config/rex/plugins/rex-portside
+git checkout v0.1.0
+sh scripts/get-portside.sh
 ```
 
 ```lua
@@ -54,9 +73,23 @@ package.path = dir .. "/lua/?/init.lua;" .. package.path
 require("rex-portside").setup({})
 ```
 
+However you installed it, finish with:
+
 ```sh
 rex config check && rex config reload
 ```
+
+## Update
+
+| Installed with | Update with |
+| --- | --- |
+| Homebrew | `brew upgrade rex-portside` |
+| Amber | `amber update stv-io/rex-portside` |
+| By hand | `git fetch --tags`, `git checkout` the new tag, `sh scripts/get-portside.sh` |
+
+Then run `rex config reload`, and close and open the panel. If it opens by itself, run
+**Portside: Open When a Crit Review Starts** again, so that part is replaced too.
+Changes are in [CHANGELOG.md](CHANGELOG.md).
 
 ## Use
 
@@ -87,8 +120,8 @@ The command palette also has **Portside: Open When a Crit Review Starts** and
 
 ### In a shell
 
-`bin/portside` is the whole program; the plugin only gives it a key. Link it into
-your `PATH` to use it directly:
+`portside` is the whole program; the plugin only gives it a key. Homebrew puts it on your
+`PATH`. Otherwise link `bin/portside` there to use it directly:
 
 ```sh
 portside            # list what this tab serves
@@ -110,12 +143,25 @@ require("rex-portside").setup({
 
 With Amber, put them in `opts`.
 
+## Linux
+
+The tests pass on Linux, but nobody has used the panel there yet. What is different:
+
+- Install `lsof`, or every review looks idle.
+- The panel can't open by itself.
+- If Rex on your Mac is connected to a Linux machine, the panel runs on that machine: a
+  click tries to open the browser there, and `localhost` means that machine. Copy a
+  `tailnet` or `lan` address instead.
+
+There is no Windows version.
+
 ## What it does on your machine
 
 - It asks rex, `ps`, `lsof` and `tailscale` what is running, every 3 seconds while
   the panel is open.
 - It requests `/` from each server in the tab to read its title: every 5 minutes, or
-  every 30 seconds for a port that didn't answer.
+  every 30 seconds for a port that didn't answer. It doesn't follow redirects to other
+  servers.
 - It never starts, stops or changes a server or a review, and contacts nothing outside
   your machine.
 - Closing the panel closes the pane labelled "🌐 Portside" in the current tab.
@@ -126,18 +172,22 @@ update can break that part.
 ## Uninstall
 
 Run **Portside: Stop Opening by Itself** if you turned it on, then remove the plugin
-from `init.lua`.
+from `init.lua`. With Homebrew, also run `brew uninstall rex-portside`.
 
 ## Develop
 
 ```sh
-python3 -m unittest tests/test_portside.py
+go build -o bin/portside ./cmd/portside
+go test ./...
 lua tests/test_plugin.lua
 ```
 
-The tests use stand-ins for rex, crit and Tailscale (`tests/fake`), and refuse to start
-without them. Tests may only stop processes through the `Popen` that started them, never
-with `os.kill` or `pkill`.
+The tests need Python 3 for the stand-in for rex. They use stand-ins for every command that
+could change something (`tests/fake`), and refuse to start without them. Tests may only stop
+a process through the `exec.Cmd` that started it, never by number or with `pkill`.
+
+To release, set the version in `cmd/portside/VERSION`, update `CHANGELOG.md`, and push a tag
+like `v0.1.0`. GitHub tests it, publishes the programs and updates the Homebrew tap.
 
 rex-portside is a community project. Superlogical does not maintain or endorse it.
 
