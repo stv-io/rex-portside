@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -206,9 +207,9 @@ func rexDo(what string, args ...string) error {
 }
 
 type size struct {
-	Columns float64 `json:"columns"`
-	Owner   any     `json:"owner"`
-	Desired any     `json:"desired"`
+	Columns float64         `json:"columns"`
+	Owner   json.RawMessage `json:"owner"`
+	Desired json.RawMessage `json:"desired"`
 }
 
 func sizeOf(session, block string) (s size) {
@@ -218,7 +219,9 @@ func sizeOf(session, block string) (s size) {
 
 // onScreen: until an app shows a tab, its panes report a made-up 80 columns.
 func (s size) onScreen() bool {
-	set := func(v any) bool { return v != nil && v != "" && v != false }
+	set := func(v json.RawMessage) bool {
+		return !slices.Contains([]string{"", "null", `""`, "[]", "{}", "false"}, string(v))
+	}
 	return set(s.Owner) || set(s.Desired)
 }
 

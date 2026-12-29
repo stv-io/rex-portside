@@ -135,10 +135,25 @@ func TestUnresolved(t *testing.T) {
 	equal(t, record{ReviewPath: f.dir}.unresolved(), 0)
 }
 
+func TestATabThatIsNotOnScreenHasNoRealWidth(t *testing.T) {
+	for reply, want := range map[string]string{ // what rex 1.0.1 answers
+		`{"columns":80,"rows":24,"owner":null,"desired":[]}`:         "0.155", // 31 of 200
+		`{"columns":124,"rows":50,"owner":"client","desired":[]}`:    "0.250",
+		`{"columns":124,"rows":50,"owner":null,"desired":[{"c":1}]}`: "0.250",
+		`{}`: "0.155",
+	} {
+		var s size
+		if err := json.Unmarshal([]byte(reply), &s); err != nil {
+			t.Fatal(err)
+		}
+		equal(t, fmt.Sprintf("%.3f", widthShare(s)), want)
+	}
+}
+
 func TestFitLeavesAHandMadeLayoutAlone(t *testing.T) {
 	me := &node{BlockID: "me", Rect: [4]float64{0.75, 0, 0.25, 1}}
 	left := &node{BlockID: "left", Rect: [4]float64{0, 0, 0.75, 1}}
-	screen := size{Columns: 31, Owner: "client"} // 31 of 124 columns: right as it is
+	screen := size{Columns: 31, Owner: json.RawMessage(`"client"`)} // 31 of 124 columns: right as it is
 	equal(t, fitIn([]*node{left, me}, me, "right", screen, "s"), fits)
 	left.Rect[2] = 0.5 // no longer its neighbour
 	equal(t, fitIn([]*node{left, me}, me, "right", screen, "s"), fits)
