@@ -1,0 +1,737 @@
+#!/usr/bin/env python3
+"""portside - the local web servers and crit reviews of a Rex tab, in a narrow live panel.
+
+  portside                 list what this tab serves
+  portside --all           and the crit reviews of every other tab
+  portside --json          the same as JSON
+  portside --block BLOCK   look from another pane than $REX_BLOCK
+
+  portside toggle          open or close the panel: under the rexpad Todo pane if the
+                           tab has one, else on the right
+  portside show | hide     one or the other
+  portside view            run the panel in this terminal. Click an address to open it, or
+                           press a row's number. a shows other tabs' reviews, q quits.
+
+  portside auto on | off   open the panel by itself when a crit review starts (macOS).
+                           A panel you close stays closed until the next review starts
+                           in that tab. A LaunchAgent keeps `portside auto run` waiting.
+
+Under a server's own address the panel lists the others that reach it:
+  tailnet (ts)  your Tailscale devices, through `tailscale serve` or an open port
+  public        the whole internet, through `tailscale funnel`
+  lan           the local network, for a server that listens on every address
+
+Environment:
+  PORTSIDE_WIDTH   the panel's width in columns (default 30)
+  PORTSIDE_OPEN    the command that opens a URL (default: open, or xdg-open on Linux)
+
+How a review is tied to a pane: crit's daemon inherits $REX_BLOCK from the shell that
+started it, and keeps it after it detaches. An agent that reconnects later
+(`crit --session ID`) counts too, so a review can belong to more than one pane.
+
+"waiting" means a crit command is still connected to the review, so an agent is blocked
+until you finish it. "idle" means the page is open but nobody is listening.
+
+It never starts, stops or changes a server or a review. Python standard library only.
+"""
+
+import argparse
+import datetime
+import html
+import json
+import os
+import plistlib
+import re
+import select
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import termios
+import time
+import tty
+import urllib.error
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+VERSION = "0.1.0"
+
+# Rex runs this with a thin PATH.
+os.environ["PATH"] = os.environ.get("PATH", "") + ":/opt/homebrew/bin:/usr/local/bin:/usr/sbin:/usr/bin:/bin"
+REX_FALLBACK = os.path.expanduser(
+    "~/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/"
+    "Rex Server.app/Contents/MacOS/rex")
+STATE = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+# `crit migrate-xdg` moves ~/.crit to the XDG state folder; read both.
+SESSION_DIRS = [Path.home() / ".crit/sessions", Path(STATE) / "crit/sessions"]
+AGENT = "io.github.stv-io.portside"
+SEEN = Path(STATE) / "portside/seen.json"
+SCOPES = ["pane", "tab", "session", "other", "closed"]
+PANEL = "🌐 Portside"  # "ports, at the side": the pane's label, and how show and hide find it
+TODO_SHARE = 0.35   # its share of the height under a Todo pane
+try:                # its width in columns: 30 is enough for "python · localhost:12345"
+    WIDTH = min(max(int(os.environ.get("PORTSIDE_WIDTH") or 30), 20), 80)
+except ValueError:
+    WIDTH = 30
+REFRESH = 3         # seconds between panel updates
+TAILSCALE = "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
+ANY = {"0.0.0.0", "::", "*"}  # what a server that listens on every address reports
+LOCAL = ANY | {"127.0.0.1", "::1", "localhost", ""}
+OPENER = "open" if sys.platform == "darwin" else "xdg-open"
+
+
+def run(*argv):
+    try:
+        return subprocess.run(argv, capture_output=True, text=True, timeout=6).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def run_json(*argv):
+    try:
+        return json.loads(run(*argv))
+    except ValueError:
+        return {}
+
+
+def rex_bin():
+    return shutil.which("rex") or REX_FALLBACK
+
+
+def rex_panes():
+    """block id -> where it is, for every pane in every Rex session."""
+    rex = rex_bin()
+    ids = [s["session_id"] for s in run_json(rex, "ls", "--json").get("sessions") or []]
+    panes = {}
+    with ThreadPoolExecutor(8) as pool:
+        for s in pool.map(lambda i: run_json(rex, "session", "inspect", i, "--json"), ids):
+            for w in s.get("windows") or []:
+                for layer in w.get("layers") or []:
+                    for b in layer.get("blocks") or []:
+                        panes[b["block_id"]] = {
+                            "block_id": b["block_id"], "label": b.get("label") or "",
+                            "window_id": w["window_id"], "tab": w.get("label") or "?",
+                            "session_id": s["session_id"], "session": s.get("label") or "?"}
+    return panes
+
+
+KNOWN = {}  # processes seen before: the panel asks ps (slow) only about new ones
+
+
+def processes():
+    """pid -> parent and $REX_BLOCK, for every crit process of this user."""
+    pids = run("pgrep", "-x", "crit").split()
+    procs = {int(p): KNOWN[int(p)] for p in pids if int(p) in KNOWN}
+    new = [p for p in pids if int(p) not in KNOWN]
+    KNOWN.clear()
+    KNOWN.update(procs)
+    if not new:
+        return procs
+    for line in run("ps", "eww", "-o", "pid=,ppid=,command=", "-p", ",".join(new)).splitlines():
+        m = re.match(r"\s*(\d+)\s+(\d+)\s+(.*)", line)
+        if m:
+            block = re.search(r"(?:^|\s)REX_BLOCK=(\S+)", m[3])
+            procs[int(m[1])] = KNOWN[int(m[1])] = {"ppid": int(m[2]), "block": block and block[1], "command": m[3]}
+    return procs
+
+
+def connections(pids):
+    """pid -> the local ports it is connected to."""
+    out, pid = {}, None
+    if pids:
+        # -l -b -w skip user lookups and blocking kernel calls: 0.02s, not 1.6s.
+        for line in run("lsof", "-nPlbw", "-a", "-iTCP", "-sTCP:ESTABLISHED", "-Fpn",
+                        "-p", ",".join(map(str, pids))).splitlines():
+            if line[0] == "p":
+                pid = int(line[1:])
+            elif line[0] == "n" and "->" in line:
+                out.setdefault(pid, set()).add(int(line.rsplit(":", 1)[1]))
+    return out
+
+
+def answers(d):
+    host = d.get("host") or "127.0.0.1"
+    try:
+        with urllib.request.urlopen(f"http://{host}:{d['port']}/api/session", timeout=1.5) as r:
+            return json.load(r).get("session_key") == d["id"]
+    except (OSError, ValueError):
+        return False
+
+
+def unresolved(review_path):
+    try:
+        r = json.loads((Path(review_path) / "review.json").read_text())
+    except (OSError, ValueError):
+        return 0
+    files = r.get("files") or {}
+    files = files.values() if isinstance(files, dict) else files
+    comments = list(r.get("review_comments") or [])
+    for f in files:
+        comments += f.get("comments") or []
+    return sum(1 for c in comments if not c.get("resolved"))
+
+
+def title(d):
+    args = d.get("args") or []
+    if args[:1] == ["live"]:
+        return "live " + " ".join(args[1:])
+    if args:
+        names = [a.rstrip("/").rsplit("/", 1)[-1] or a for a in args]
+        return names[0] + (f" +{len(names) - 1}" if len(names) > 1 else "")
+    where = os.path.basename(d.get("cwd") or "") or "?"
+    return f"changes in {where}" + (f" ({d['branch']})" if d.get("branch") else "")
+
+
+def age(started):
+    try:
+        t = datetime.datetime.fromisoformat(re.sub(r"\.\d+", "", started).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return "?"
+    s = int((datetime.datetime.now(datetime.timezone.utc) - t).total_seconds())
+    return f"{s // 86400}d" if s >= 86400 else f"{s // 3600}h" if s >= 3600 else f"{max(s, 0) // 60}m"
+
+
+def records():
+    """Session id -> what crit wrote about it when it started. Some may be dead."""
+    found = {}
+    for folder in SESSION_DIRS:
+        for f in folder.glob("*.json"):
+            try:
+                d = json.loads(f.read_text())
+                d["id"] = f.stem
+                d["port"], d["pid"] = int(d["port"]), int(d["pid"])
+                found[f.stem] = d
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+    return found
+
+
+def look(here):
+    """(every open review, every Rex pane)."""
+    recs = list(records().values())
+
+    with ThreadPoolExecutor(12) as pool:
+        panes_f = pool.submit(rex_panes)
+        procs = processes()
+        daemons = {d["pid"] for d in recs}
+        clients = [p for p in procs if p not in daemons]
+        conns_f = pool.submit(connections, clients)
+        recs = [d for d, ok in zip(recs, pool.map(answers, recs)) if ok]
+        panes, conns = panes_f.result(), conns_f.result()
+
+    ports = {d["port"] for d in recs}
+    launched = {procs[d["pid"]]["ppid"]: d["id"] for d in recs if d["pid"] in procs}
+
+    def serves(p, d):
+        """Is review d the one client p waits on? A starting crit also probes every
+        other daemon, and those connections linger for a while."""
+        if p in launched:
+            return launched[p] == d["id"]
+        named = re.search(r"\s--session[ =](\S+)", procs[p]["command"])
+        if named:
+            return named[1] == d["id"]
+        if len(conns[p] & ports) == 1:
+            return True
+        args = " ".join(d.get("args") or [])
+        return bool(args) and f" {args} " in procs[p]["command"] + " "
+
+    mine = panes.get(here) or {}
+    found = []
+    for d in recs:
+        waiting = [p for p in clients if d["port"] in conns.get(p, ()) and serves(p, d)]
+        blocks = [procs[p]["block"] for p in waiting] + [procs.get(d["pid"], {}).get("block")]
+        best = ("closed", None)
+        for b in blocks:
+            p = panes.get(b)
+            if not p:
+                continue
+            scope = ("pane" if b == here else
+                     "tab" if p["window_id"] == mine.get("window_id") else
+                     "session" if p["session_id"] == mine.get("session_id") else "other")
+            if SCOPES.index(scope) < SCOPES.index(best[0]):
+                best = (scope, p)
+        found.append({
+            "id": d["id"], "url": url_of({d.get("host") or ""}, d["port"]), "host": d.get("host") or "",
+            "title": title(d),
+            "cwd": d.get("cwd"), "args": d.get("args") or [], "scope": best[0], "pane": best[1],
+            "waiting": bool(waiting), "unresolved": unresolved(d.get("review_path") or ""),
+            "age": age(d.get("started_at")), "started_at": d.get("started_at") or ""})
+    found.sort(key=lambda r: r["started_at"], reverse=True)
+    found.sort(key=lambda r: (SCOPES.index(r["scope"]), not r["waiting"]))
+    return found, panes
+
+
+def url_of(addresses, port):
+    """Where this Mac opens a server that listens on these addresses."""
+    host = "localhost" if addresses & LOCAL else min(addresses)
+    return f"http://{f'[{host}]' if ':' in host else host}:{port}"
+
+
+def network(address):
+    a, b = (address.split(".") + ["", ""])[:2]
+    tail = a == "100" and b.isdigit() and 64 <= int(b) < 128 or address.startswith("fd7a:115c:a1e0:")
+    return "tailnet" if tail else "lan"
+
+
+def lan_ip():
+    """This Mac's address on the local network. Connecting UDP sends nothing."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("192.0.2.1", 9))
+            ip = s.getsockname()[0]
+    except OSError:
+        return None
+    return ip if network(ip) == "lan" else None
+
+
+def shared(config, ip, name):
+    """local port -> [(network, URL)], from `tailscale serve status --json`."""
+    out = {}
+
+    def add(target, public, url):
+        m = re.search(r"(?:^|//)(?:127\.0\.0\.1|localhost|\[::1\]):(\d+)", target or "")
+        if m:
+            out.setdefault(int(m[1]), []).append(("public" if public else "tailnet", url))
+
+    # Foreground: shares that last as long as the command that made them.
+    for c in [config, *(config.get("Foreground") or {}).values()]:
+        tcp = c.get("TCP") or {}
+        funnel = {k.rsplit(":", 1)[1] for k, on in (c.get("AllowFunnel") or {}).items() if on}
+        for port, h in tcp.items():
+            # The IP works even where the tailnet has device names switched off;
+            # TLS needs the name.
+            tls = h.get("TerminateTLS") or (port in funnel and name)
+            add(h.get("TCPForward"), port in funnel, f"https://{tls}:{port}" if tls else f"http://{ip}:{port}")
+        for hostport, web in (c.get("Web") or {}).items():
+            host, port = hostport.rsplit(":", 1)
+            scheme, usual = ("https", "443") if (tcp.get(port) or {}).get("HTTPS") else ("http", "80")
+            for path, h in (web.get("Handlers") or {}).items():
+                add(h.get("Proxy"), port in funnel,
+                    f"{scheme}://{host}{'' if port == usual else ':' + port}{path.rstrip('/')}")
+    return out
+
+
+TAILNET = {"due": 0, "ip": None, "shared": {}}
+
+
+def tailnet():
+    """This Mac's tailnet IP and what it shares there, asked again every 10 seconds."""
+    if time.monotonic() >= TAILNET["due"]:
+        os.environ["TAILSCALE_BE_CLI"] = "1"  # never start the app
+        cli = shutil.which("tailscale") or (TAILSCALE if os.path.exists(TAILSCALE) else None)
+        st = run_json(cli, "status", "--json", "--peers=false") if cli else {}
+        me = st.get("Self") or {}
+        ip = next(iter(me.get("TailscaleIPs") or []), None) if st.get("BackendState") == "Running" else None
+        TAILNET.update(due=time.monotonic() + 10, ip=ip, shared=shared(
+            run_json(cli, "serve", "status", "--json"), ip, (me.get("DNSName") or "").rstrip(".")) if ip else {})
+    return TAILNET["ip"], TAILNET["shared"]
+
+
+def also(addresses, port):
+    """[(network, URL)] for every other address that reaches a server."""
+    ip, shares = tailnet()
+    out = list(shares.get(port) or [])
+    direct = {a for a in addresses if a not in LOCAL and not a.startswith("127.")}
+    if addresses & ANY:
+        direct |= {a for a in (ip, lan_ip()) if a}
+    out += [(network(a), url_of({a}, port)) for a in sorted(direct)]
+    main = url_of(addresses, port)
+    return [x for i, x in enumerate(out) if x[1] != main and x not in out[:i]]
+
+
+PAGES = {}  # port -> (is it a web page, its title, when to ask again)
+
+
+def page(port, address):
+    """(answers HTTP?, <title>), cached so a server isn't asked every few seconds."""
+    hit = PAGES.get(port)
+    if hit and time.monotonic() < hit[2]:
+        return hit[:2]
+    host = {"0.0.0.0": "127.0.0.1", "::": "[::1]", "::1": "[::1]"}.get(address, address)
+    ok, name = False, ""
+    try:
+        with urllib.request.urlopen(f"http://{host}:{port}/", timeout=1) as r:
+            ok = True
+            m = re.search(r"<title[^>]*>\s*(.*?)\s*</title>", r.read(32768).decode(errors="replace"), re.I | re.S)
+            name = html.unescape(re.sub(r"\s+", " ", m[1])) if m else ""
+    except urllib.error.HTTPError:
+        ok = True
+    except Exception:  # not HTTP (a database, say), or not up yet
+        pass
+    PAGES[port] = (ok, name, time.monotonic() + (300 if ok else 30))
+    return ok, name
+
+
+def servers(panes, here, skip):
+    """Other web servers started in this tab's panes. Rex knows each pane's ports."""
+    if here not in panes:
+        return []
+    tab = [p for p in panes.values() if p["window_id"] == panes[here]["window_id"] and p["label"] != PANEL]
+    found = {}
+    for p in tab:
+        r = run_json(rex_bin(), "block", "call", "-s", p["session_id"], "-b", p["block_id"], "ports")
+        by_pid = {x["pid"]: x for x in r.get("processes") or []}
+        listens = {}
+        for port in r.get("ports") or []:
+            listens.setdefault(port["port"], set()).add(port["address"])
+        for port in r.get("ports") or []:
+            proc = by_pid.get(port.get("pid"), {})
+            kind = re.sub(r"[\d.]+$", "", (proc.get("name") or "?").lower()) or "?"
+            n = port["port"]
+            # Claude Code's own port is not something to open.
+            if n in skip or n in found or kind in ("claude", "crit"):
+                continue
+            on = listens[n]
+            ok, name = page(n, "127.0.0.1" if on & {"127.0.0.1", "0.0.0.0", "*"} else min(on))
+            if ok:
+                found[n] = {"kind": kind, "url": url_of(on, n), "also": also(on, n),
+                            "title": name or os.path.basename(proc.get("cwd") or "") or kind}
+    return [found[n] for n in sorted(found)]
+
+
+def panel_of(block):
+    """(session, the tab's panel, the tab's Todo pane), as ids or None."""
+    panes = rex_panes()
+    if block not in panes:
+        sys.exit("portside: not in a Rex pane (pass --block)")
+    tab = [p for p in panes.values() if p["window_id"] == panes[block]["window_id"]]
+    find = lambda label: next((p["block_id"] for p in tab if p["label"] == label), None)
+    return panes[block]["session_id"], find(PANEL), find("Todo")
+
+
+# Rex picks a pane's icon by its program, so Python would get the Python logo. Perl
+# has none: it starts the viewer, waits for it, and leaves the plain terminal icon.
+WRAP = ["/usr/bin/perl", "-e", '$0 = "portside"; exit(system({$ARGV[0]} @ARGV) >> 8)', "--"]
+
+
+def settings():
+    return {n: os.environ[n] for n in ("PORTSIDE_WIDTH", "PORTSIDE_OPEN") if os.environ.get(n)}
+
+
+def show(block, session, todo):
+    if todo:
+        anchor, side, share = todo, "below", TODO_SHARE
+    else:
+        anchor, side = block, "right"
+        share = width_share(run_json(rex_bin(), "block", "call", "-s", session, "-b", block, "size"))
+    where = ["-b", anchor, f"--split={side}", f"--ratio={round(share * 100)}"]
+    env = [f"--env={name}={value}" for name, value in settings().items()]
+    r = subprocess.run([rex_bin(), "split", "-s", session, *where, *env, "--focus=false", "--shell=none",
+                        f"--label={PANEL}", "--", *(WRAP if os.path.exists(WRAP[0]) else []),
+                        sys.executable, os.path.abspath(__file__), "view", side],
+                       capture_output=True, text=True)
+    if r.returncode:
+        sys.exit("portside: could not open the panel: " + r.stderr.strip())
+
+
+def on_screen(size):
+    """Until an app shows a tab, its panes report a made-up 80 columns."""
+    return bool(size.get("owner") or size.get("desired"))
+
+
+def width_share(size, own=0):
+    cols = (size.get("columns") or 0) + own if on_screen(size) else 200
+    return min(max((WIDTH + 1) / cols, 0.08), 0.4)
+
+
+def fit(me, side):
+    """Give the panel its intended share of the split it was opened in. Rex sometimes
+    makes it half whatever --ratio said, and a tab that hasn't been on screen has no
+    real width to go by. Returns True if the size is right, None if it's too early."""
+    p = rex_panes().get(me)
+    if not p:
+        return None
+    session = p["session_id"]
+    size = run_json(rex_bin(), "block", "call", "-s", session, "-b", me, "size")
+    if not on_screen(size):
+        return None
+    for w in run_json(rex_bin(), "session", "inspect", session, "--json").get("windows") or []:
+        for layer in w["layers"]:
+            rects = {}
+            find_rects(layer.get("layout") or {}, rects)
+            if me not in rects:
+                continue
+            x, y, width, height = rects[me]
+            near = lambda a, b: abs(a - b) < 0.001
+            if side == "right":
+                other = next((b for b, r in rects.items() if near(r[0] + r[2], x) and near(r[1], y)), None)
+                axis, direction = 2, "horizontal"
+            else:
+                other = next((b for b, r in rects.items() if near(r[1] + r[3], y) and near(r[0], x)), None)
+                axis, direction = 3, "vertical"
+            if not other:
+                return True  # rearranged by hand: leave it
+            both = rects[me][axis] + rects[other][axis]
+            share = TODO_SHARE if side == "below" else min(max(
+                (WIDTH + 1) / (size["columns"] / width * both), 0.08), 0.4)
+            if abs(rects[me][axis] / both - share) < 0.01:
+                return True
+            subprocess.run([rex_bin(), "api", "call", "-s", session, "session.resize_pane", json.dumps(
+                {"direction": direction, "before_block_id": other, "after_block_id": me,
+                 "ratio": round(1 - share, 4)})], capture_output=True)
+            return False
+    return None
+
+
+def find_rects(node, out):
+    if node.get("block_id"):
+        out[node["block_id"]] = node["rect"]
+    for side in ("before", "after"):
+        if node.get("split"):
+            find_rects(node["split"][side], out)
+
+
+def auto(what):
+    if sys.platform != "darwin":
+        sys.exit("portside: auto needs macOS")
+    agent = Path.home() / f"Library/LaunchAgents/{AGENT}.plist"
+    domain = f"gui/{os.getuid()}"
+    if what == "run":
+        return auto_run()
+    if what not in ("on", "off"):
+        sys.exit("portside: use auto on or auto off")
+    subprocess.run(["launchctl", "bootout", f"{domain}/{AGENT}"], capture_output=True)
+    agent.unlink(missing_ok=True)
+    if what == "off":
+        SEEN.unlink(missing_ok=True)
+        print("The panel no longer opens by itself.")
+        return
+    remember({i: d.get("started_at") for i, d in records().items()})
+    agent.parent.mkdir(parents=True, exist_ok=True)
+    agent.write_bytes(plistlib.dumps({
+        # `python3` on PATH outlives a Homebrew upgrade; sys.executable may not.
+        "Label": AGENT, "ProgramArguments": [shutil.which("python3") or sys.executable,
+                                             os.path.abspath(__file__), "auto", "run"],
+        "EnvironmentVariables": settings(),
+        "RunAtLoad": True, "KeepAlive": True, "ProcessType": "Background",
+        "StandardErrorPath": str(SEEN.with_name("auto.log"))}))
+    r = subprocess.run(["launchctl", "bootstrap", domain, str(agent)], capture_output=True, text=True)
+    if r.returncode:
+        sys.exit("portside: launchctl: " + r.stderr.strip())
+    print(f"The panel opens by itself when a review starts ({agent}).")
+
+
+def remember(seen):
+    SEEN.parent.mkdir(parents=True, exist_ok=True)
+    SEEN.write_text(json.dumps(seen))
+
+
+def auto_run():
+    """Open the panel in the tab of every review that starts, until stopped. Sleeps
+    until crit's sessions folder changes. (launchd's own WatchPaths loses changes
+    made while the previous run is ending.)"""
+    try:
+        seen = json.loads(SEEN.read_text())
+    except (OSError, ValueError):
+        seen = {i: d.get("started_at") for i, d in records().items()}
+    kq, watched, waiting = select.kqueue(), {}, {}
+    while True:
+        for d in SESSION_DIRS:
+            if d not in watched and d.is_dir():
+                watched[d] = os.open(d, os.O_RDONLY)
+                kq.control([select.kevent(watched[d], select.KQ_FILTER_VNODE,
+                                          select.KQ_EV_ADD | select.KQ_EV_CLEAR, select.KQ_NOTE_WRITE)], 0)
+        now = {i: d.get("started_at") for i, d in records().items()}
+        fresh = {i for i in now if seen.get(i) != now[i]}
+        if fresh:
+            found = [r for r in look(None)[0] if r["id"] in fresh]
+            for pane in {r["pane"]["window_id"]: r["pane"] for r in found if r["pane"]}.values():
+                try:
+                    session, panel, todo = panel_of(pane["block_id"])
+                    if not panel:
+                        show(pane["block_id"], session, todo)
+                except SystemExit as e:  # the pane went away meanwhile
+                    print(e, file=sys.stderr, flush=True)
+            # One that doesn't answer yet may still be starting: give it 15 seconds.
+            t = time.monotonic()
+            waiting = {i: waiting.get(i, t) for i in fresh - {r["id"] for r in found}}
+            waiting = {i: since for i, since in waiting.items() if t - since < 15}
+        else:
+            waiting = {}
+        latest = {i: t for i, t in now.items() if i not in waiting}
+        if latest != seen or not SEEN.exists():
+            remember(latest)
+        seen = latest
+        # The minute is for a sessions folder that didn't exist yet.
+        kq.control(None, 8, 0.5 if waiting else 60)
+
+
+def hide(session, panel):
+    subprocess.run([rex_bin(), "block", "close", "-s", session, panel], capture_output=True)
+
+
+def clip(text, width):
+    text = "".join(c for c in text if c.isprintable())
+    return text if len(text) <= width else text[:max(width - 1, 0)] + "…"
+
+
+def snapshot(block):
+    """The panel's rows: this tab's reviews, its other web servers, other tabs' reviews."""
+    found, panes = look(block)
+    for r in found:
+        r["kind"] = "crit"
+        r["also"] = also({r["host"]}, int(r["url"].rsplit(":", 1)[1]))
+    mine = [r for r in found if r["scope"] in ("pane", "tab")]
+    others = [r for r in found if r not in mine]
+    return mine + servers(panes, block, {int(r["url"].rsplit(":", 1)[1]) for r in found}), others
+
+
+def draw(rows_, expanded):
+    """Paint the panel; returns {screen row: URL} for clicks, and the URLs by number."""
+    mine, others = rows_
+    cols, rows = os.get_terminal_size()
+    dim, off = "\x1b[2m", "\x1b[0m"
+    lines, links = [], {}
+    listed = mine + (others if expanded else [])
+    if not mine:
+        lines += [f"{dim} {clip('No URLs in this tab', cols - 2)}{off}", ""]
+    for i, r in enumerate(listed, 1):
+        if expanded and i == len(mine) + 1:
+            lines += [f"{dim} {clip('── other tabs ──', cols - 2)}{off}", ""]
+        top = len(lines) + 2  # the screen row of the title
+        live = r.get("waiting", True)
+        dot = f"\x1b[34m●{off}" if live else f"{dim}○{off}"
+        lines.append(f" {dot} \x1b[1m{i if i < 10 else ' '} {clip(r['title'], cols - 6)}{off}")
+        kind, address = r["kind"], r["url"].removeprefix("http://")
+        room = cols - 4 - len(kind) - 3
+        lines.append(f"   \x1b[36m{kind}{off}{dim} · {off}\x1b[4;34m{clip(address, room)}{off}")
+        for where, url in r["also"]:
+            links[len(lines) + 2] = url
+            address = url.split("://", 1)[1]
+            if where == "tailnet" and len(address) > cols - 4 - len("tailnet · "):
+                where = "ts"
+            colour = "1;31" if where == "public" else "35"
+            lines.append(f"   \x1b[{colour}m{where}{off}{dim} · {off}"
+                         f"\x1b[4;34m{clip(address, cols - 4 - len(where) - 3)}{off}")
+        if "waiting" in r:
+            bits = ["waiting" if r["waiting"] else "idle", r["age"]]
+            if r["unresolved"]:
+                bits.append(f"{r['unresolved']} open")
+            lines.append(f"   {dim}{clip(' · '.join(bits), cols - 4)}{off}")
+        if expanded and i > len(mine) and r["pane"]:
+            lines.append(f"   {dim}{clip(r['pane']['session'] + ' / ' + r['pane']['tab'], cols - 4)}{off}")
+        for row in range(top, len(lines) + 2):
+            links.setdefault(row, r["url"])
+        lines.append("")
+    body = lines[:max(rows - 3, 1)]
+    links = {row: url for row, url in links.items() if row <= len(body) + 1}
+    if others:
+        text = "a: hide other tabs" if expanded else f"a: {len(others)} in other tabs"
+        body += [""] * (rows - 2 - len(body)) + [f"{dim} {clip(text, cols - 2)}{off}"]
+        links[len(body) + 1] = "more"
+    # One write inside a synchronized update, so the panel never flickers.
+    sys.stdout.write("\x1b[?2026h\x1b[H\x1b[2J\r\n" + "\r\n".join(body) + "\x1b[?2026l")
+    sys.stdout.flush()
+    return links, [r["url"] for r in listed]
+
+
+def view(block, side):
+    if not sys.stdin.isatty():
+        sys.exit("portside: view needs a terminal")
+    opener = os.environ.get("PORTSIDE_OPEN") or OPENER
+    fd, old = sys.stdin.fileno(), termios.tcgetattr(sys.stdin)
+    wake_r, wake_w = os.pipe()
+    signal.signal(signal.SIGWINCH, lambda *_: os.write(wake_w, b"w"))
+    for s in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(s, lambda *_: sys.exit())
+    try:
+        tty.setcbreak(fd)
+        sys.stdout.write("\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h")
+        found, expanded = snapshot(block), False
+        shown, due = None, time.monotonic() + REFRESH
+        # Fit until it has been right twice, then never again: from there on the
+        # size is the user's.
+        unfit = 2 if side in ("right", "below") else 0
+        while True:
+            state = (json.dumps(found), expanded, os.get_terminal_size())
+            if state != shown:
+                links, urls = draw(found, expanded)
+                shown = state
+            if unfit:
+                ok = fit(block, side)
+                unfit -= 1 if ok else 0
+                if ok is not None:
+                    due = min(due, time.monotonic() + 0.5)
+            ready, _, _ = select.select([fd, wake_r], [], [], max(due - time.monotonic(), 0))
+            if wake_r in ready:
+                os.read(wake_r, 64)
+            if fd in ready:
+                data = os.read(fd, 1024).decode(errors="replace")
+                if not data:
+                    return
+                click = re.search(r"\x1b\[<0;\d+;(\d+)M", data)
+                url = None
+                if click:
+                    url = links.get(int(click[1]))
+                elif data == "a":
+                    expanded = not expanded
+                elif data == "q":
+                    return
+                elif data in "123456789" and int(data) <= len(urls):
+                    url = urls[int(data) - 1]
+                if url == "more":
+                    expanded = not expanded
+                elif url:
+                    subprocess.Popen([opener, url], stdin=subprocess.DEVNULL,
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if time.monotonic() >= due:
+                found = snapshot(block)
+                due = time.monotonic() + REFRESH
+    except KeyboardInterrupt:
+        pass
+    finally:
+        sys.stdout.write("\x1b[?1000l\x1b[?1006l\x1b[?25h\x1b[?1049l")
+        sys.stdout.flush()
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+
+def main():
+    sys.stdout.reconfigure(encoding="utf-8")
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("command", nargs="?", choices=["list", "show", "hide", "toggle", "auto", "view"],
+                    default="list")
+    ap.add_argument("what", nargs="?", help="with auto: on or off")
+    ap.add_argument("--version", action="version", version=f"portside {VERSION}")
+    ap.add_argument("--json", action="store_true", help="print JSON")
+    ap.add_argument("--block", default=os.environ.get("REX_BLOCK"), help="pane to look from")
+    ap.add_argument("--all", action="store_true", help="list other tabs' reviews too")
+    a = ap.parse_args()
+    if a.command == "view":
+        return view(a.block, a.what)
+    if a.command == "auto":
+        return auto(a.what)
+    if a.command != "list":
+        session, panel, todo = panel_of(a.block)
+        if panel and a.command != "show":
+            hide(session, panel)
+        elif not panel and a.command != "hide":
+            show(a.block, session, todo)
+        return
+    listing(a.block, a.all, a.json)
+
+
+def listing(block, everything, as_json):
+    mine, others = snapshot(block)
+    if as_json:
+        print(json.dumps({"tab": mine, "others": others}, indent=2))
+        return
+    everything = everything or not block
+    if not mine and not (everything and others):
+        print("Nothing is being served" + (" in this tab." if block else "."))
+    for r in mine + (others if everything else []):
+        lines = [f"{'●' if r.get('waiting', True) else '○'} {r['title']}", f"  {r['kind']:<8} {r['url']}"]
+        lines += [f"  {where:<8} {url}" for where, url in r["also"]]
+        if "waiting" in r:
+            bits = ["waiting for you" if r["waiting"] else "idle", r["age"]]
+            bits += [f"{r['unresolved']} open"] if r["unresolved"] else []
+            bits += [f"{r['pane']['session']} / {r['pane']['tab']}"] if r in others and r["pane"] else []
+            lines.append("  " + " · ".join(bits))
+        print("\n".join(lines))
+    if others and not everything:
+        print(f"{len(others)} more in other tabs: portside --all")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

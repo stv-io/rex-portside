@@ -1,0 +1,4 @@
+#!/bin/sh
+# `tailscale serve status --json` or `tailscale status --json --peers=false`
+[ "$1" = serve ] && exec cat "$FAKE/serve.json"
+echo '{"BackendState": "Running", "Self": {"TailscaleIPs": ["100.101.102.103"], "DNSName": "mac.example.ts.net."}}'
