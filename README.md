@@ -93,8 +93,6 @@ Changes are in [CHANGELOG.md](CHANGELOG.md).
 
 ## Use
 
-<img src="docs/panel.png" width="300" align="right" alt="The panel: a crit review waiting for 2 minutes, a node server with a Tailscale address, and a Python server with public, Tailscale and local network addresses">
-
 | Key | Where | What it does |
 | --- | --- | --- |
 | `cmd+shift+o` | any pane | Open or close the panel |
@@ -105,6 +103,8 @@ Changes are in [CHANGELOG.md](CHANGELOG.md).
 
 The panel opens on the right, or under the
 [rexpad](https://github.com/almonk/rexpad) Todo pane if the tab has one.
+
+<img src="docs/panel.png" width="300" alt="The panel: a crit review waiting for 2 minutes, a node server with a Tailscale address, and a Python server with public, Tailscale and local network addresses">
 
 | Label | Who can reach it | When it appears |
 | --- | --- | --- |
