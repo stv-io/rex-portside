@@ -45,10 +45,16 @@ func TestShared(t *testing.T) {
 }
 
 func TestAlso(t *testing.T) {
+	for _, ip := range []string{"192.168.1.20", "10.1.0.20"} { // the order must not depend on it
+		t.Run(ip, func(t *testing.T) { testAlso(t, ip) })
+	}
+}
+
+func testAlso(t *testing.T, ip string) {
 	realLan := lanIP
 	t.Cleanup(func() { lanIP = realLan; tailnet.due = time.Time{} })
-	lanIP = func() string { return "192.168.1.20" }
-	tail, lan := Share{"tailnet", "http://100.101.102.103:3000"}, Share{"lan", "http://192.168.1.20:3000"}
+	lanIP = func() string { return ip }
+	tail, lan := Share{"tailnet", "http://100.101.102.103:3000"}, Share{"lan", "http://" + ip + ":3000"}
 	for _, c := range []struct {
 		on, ip string
 		shares []Share
@@ -60,7 +66,7 @@ func TestAlso(t *testing.T) {
 		{"0.0.0.0 ::", "100.101.102.103", nil, []Share{tail, lan}},
 		{"0.0.0.0", "100.101.102.103", []Share{tail}, []Share{tail, lan}}, // listed once
 		{"*", "", nil, []Share{lan}},
-		{"192.168.1.20", "100.101.102.103", nil, nil}, // it is the main address already
+		{ip, "100.101.102.103", nil, nil}, // it is the main address already
 	} {
 		tailnet.due, tailnet.ip, tailnet.shares = time.Now().Add(time.Minute), c.ip, map[int][]Share{3000: c.shares}
 		equal(t, also(strings.Fields(c.on), 3000), c.want)

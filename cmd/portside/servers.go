@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"html"
 	"io"
 	"net"
@@ -189,7 +190,9 @@ func also(addresses []string, port int) []Share {
 			}
 		}
 	}
-	slices.Sort(direct)
+	slices.SortFunc(direct, func(a, b string) int { // tailnet before lan
+		return cmp.Or(cmp.Compare(network(b), network(a)), cmp.Compare(a, b))
+	})
 	all := slices.Clone(tailnet.shares[port])
 	for _, a := range direct {
 		all = append(all, Share{network(a), urlOf([]string{a}, port)})
