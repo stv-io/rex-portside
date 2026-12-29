@@ -259,13 +259,17 @@ func look(here string) ([]Row, Panes) {
 		do(func() { answers[i] = r.answers() })
 	}
 	procs := processes()
-	daemons := map[int]bool{}
+	daemons := map[int]string{}
 	for _, r := range recs {
-		daemons[r.PID] = true
+		daemons[r.PID] = r.id
 	}
+	// The review that each crit command started: "" while it has no record yet.
+	launched := map[int]string{}
 	var clients []int
-	for pid := range procs {
-		if !daemons[pid] {
+	for pid, p := range procs {
+		if id, ok := daemons[pid]; ok || strings.Contains(p.command+" ", " _serve ") {
+			launched[p.ppid] = id
+		} else {
 			clients = append(clients, pid)
 		}
 	}
@@ -275,14 +279,10 @@ func look(here string) ([]Row, Panes) {
 
 	var open []record
 	ports := map[int]bool{}
-	launched := map[int]string{}
 	for i, r := range recs {
 		if answers[i] {
 			open = append(open, r)
 			ports[r.Port] = true
-			if p, ok := procs[r.PID]; ok {
-				launched[p.ppid] = r.id
-			}
 		}
 	}
 

@@ -91,6 +91,25 @@ func TestLeavesOutADeadReview(t *testing.T) {
 	}
 }
 
+func TestAReviewThatIsStartingIsNotTakenForAnother(t *testing.T) {
+	t.Parallel()
+	f := newFake(t)
+	// 202 has just started the daemon 104, which doesn't answer yet, and probes spec.md's.
+	f.add("pgrep", "104\n202\n")
+	f.add("ps", "  104   202 crit _serve REX_BLOCK=agent\n  202   200 crit new.md REX_BLOCK=agent\n")
+	f.add("lsof", fmt.Sprintf("p202\nn127.0.0.1:50001->127.0.0.1:%d\n", f.spec))
+	for _, record := range []bool{false, true} {
+		if record {
+			f.review("ddd", 104, 1, "new.md")
+		}
+		found := f.found()
+		equal(t, titles(found.Others), []string{"spec.md crit"})
+		if len(found.Others) == 1 && found.Others[0].Waiting {
+			t.Error("nobody waits on spec.md")
+		}
+	}
+}
+
 func TestOpensOnTheRight(t *testing.T) {
 	t.Parallel()
 	f := newFake(t)
